@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.net.Uri
@@ -25,6 +26,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
@@ -175,6 +177,8 @@ class MainActivity : Activity() {
     private lateinit var dateView: TextView
     private lateinit var favoritesContainer: LinearLayout
     private lateinit var searchInput: EditText
+    private lateinit var searchContainer: LinearLayout
+    private lateinit var searchButton: TextView
     private lateinit var adapter: AppsAdapter
     private lateinit var widgetContainer: LinearLayout
     private lateinit var widgetEmptyView: TextView
@@ -427,13 +431,25 @@ class MainActivity : Activity() {
                 }
             })
         }
-        column.addView(
+        // Search box lives at the bottom, hidden until the magnifier is
+        // tapped; with adjustResize it then sits just above the keyboard.
+        searchContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setBackgroundColor(Color.rgb(26, 26, 26))
+            visibility = View.GONE
+        }
+        searchContainer.addView(
             searchInput,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(16), 0, dp(16), dp(8)) }
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
+        val closeSearch = text("✕", 20f, color = Color.rgb(170, 170, 170)).apply {
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            isClickable = true
+            setOnClickListener { hideSearch() }
+        }
+        searchContainer.addView(closeSearch)
 
         adapter = AppsAdapter()
         val list = ListView(this).apply {
@@ -472,6 +488,44 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        root.addView(
+            searchContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply { setMargins(dp(16), 0, dp(16), dp(8)) }
+        )
+        searchButton = text("⌕", 36f).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.rgb(38, 38, 38))
+            }
+            isClickable = true
+            setOnClickListener { openSearch() }
+        }
+        root.addView(
+            searchButton,
+            FrameLayout.LayoutParams(
+                dp(64), dp(64), Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(0, 0, dp(20), dp(96)) }
+        )
+        // Closing the keyboard closes the search box with it.
+        var imeWasVisible = false
+        root.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+                if (imeWasVisible && !imeVisible &&
+                    ::searchContainer.isInitialized &&
+                    searchContainer.visibility == View.VISIBLE
+                ) {
+                    hideSearch()
+                }
+                imeWasVisible = imeVisible
+            }
+            view.onApplyWindowInsets(insets)
+        }
 
         return root
     }
@@ -788,15 +842,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun toggleSearch() {
-        if (searchInput.visibility == View.VISIBLE) {
-            hideSearch()
-        } else {
-            searchInput.visibility = View.VISIBLE
-            searchInput.requestFocus()
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
-        }
+    private fun openSearch() {
+        if (!::searchContainer.isInitialized) return
+        searchContainer.visibility = View.VISIBLE
+        searchButton.visibility = View.GONE
+        searchInput.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
     }
 
     private fun hideSearch() {
@@ -805,6 +857,8 @@ class MainActivity : Activity() {
         // Drop focus as well as hiding the keyboard: a still-focused search
         // box brings the keyboard back when the Home key returns here.
         searchInput.clearFocus()
+        if (::searchContainer.isInitialized) searchContainer.visibility = View.GONE
+        if (::searchButton.isInitialized) searchButton.visibility = View.VISIBLE
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(searchInput.windowToken, 0)
     }
