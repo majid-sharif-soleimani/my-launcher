@@ -179,6 +179,7 @@ class MainActivity : Activity() {
     private lateinit var searchInput: EditText
     private lateinit var searchContainer: LinearLayout
     private lateinit var searchButton: TextView
+    private var searchOpenedAt: Long = 0L
     private lateinit var adapter: AppsAdapter
     private lateinit var widgetContainer: LinearLayout
     private lateinit var widgetEmptyView: TextView
@@ -511,12 +512,25 @@ class MainActivity : Activity() {
                 dp(64), dp(64), Gravity.BOTTOM or Gravity.END
             ).apply { setMargins(0, 0, dp(20), dp(96)) }
         )
+        // Edge-to-edge windows are not resized for the keyboard, so lift
+        // the search box by the keyboard's height to sit just above it.
         // Closing the keyboard closes the search box with it.
         var imeWasVisible = false
         root.setOnApplyWindowInsetsListener { view, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
                 val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+                val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+                if (::searchContainer.isInitialized) {
+                    val params =
+                        searchContainer.layoutParams as FrameLayout.LayoutParams
+                    val bottom = imeBottom + dp(8)
+                    if (params.bottomMargin != bottom) {
+                        params.bottomMargin = bottom
+                        searchContainer.layoutParams = params
+                    }
+                }
                 if (imeWasVisible && !imeVisible &&
+                    System.currentTimeMillis() - searchOpenedAt > 600 &&
                     ::searchContainer.isInitialized &&
                     searchContainer.visibility == View.VISIBLE
                 ) {
@@ -844,6 +858,7 @@ class MainActivity : Activity() {
 
     private fun openSearch() {
         if (!::searchContainer.isInitialized) return
+        searchOpenedAt = System.currentTimeMillis()
         searchContainer.visibility = View.VISIBLE
         searchButton.visibility = View.GONE
         searchInput.requestFocus()
