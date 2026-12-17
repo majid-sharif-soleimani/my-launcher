@@ -44,6 +44,9 @@ import kotlin.math.roundToInt
 /** Horizontal pager with page snapping. Inner vertical scrollers keep working. */
 class PagerScrollView(context: Context) : HorizontalScrollView(context) {
     var pageWidth: Int = 0
+    private var downX = 0f
+    private var startPage = 1
+    private var velocityTracker: android.view.VelocityTracker? = null
 
     fun currentPage(): Int =
         if (pageWidth == 0) 1 else (scrollX.toFloat() / pageWidth).roundToInt().coerceIn(0, 2)
@@ -54,26 +57,42 @@ class PagerScrollView(context: Context) : HorizontalScrollView(context) {
         if (smooth) smoothScrollTo(x, 0) else scrollTo(x, 0)
     }
 
+    // Snapping is decided in onTouchEvent from drag distance + velocity.
+    // The default fling would fight that animation and make the page flicker.
     override fun fling(velocityX: Int) {
-        if (pageWidth == 0) {
-            super.fling(velocityX)
-            return
-        }
-        val current = currentPage()
-        val target = when {
-            velocityX > 400 -> current + 1
-            velocityX < -400 -> current - 1
-            else -> current
-        }
-        goToPage(target)
+        // Intentionally empty.
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
-        val handled = super.onTouchEvent(ev)
-        if (ev.action == MotionEvent.ACTION_UP || ev.action == MotionEvent.ACTION_CANCEL) {
-            post { goToPage(currentPage()) }
+        if (velocityTracker == null) {
+            velocityTracker = android.view.VelocityTracker.obtain()
         }
-        return handled
+        velocityTracker?.addMovement(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x
+                startPage = currentPage()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val dx = ev.x - downX
+                velocityTracker?.computeCurrentVelocity(1000)
+                val velocityX = velocityTracker?.xVelocity ?: 0f
+                velocityTracker?.recycle()
+                velocityTracker = null
+                // A short swipe is enough: ~15% of the page or a quick flick.
+                // Finger moving left reveals the page on the right, and vice versa.
+                val threshold = pageWidth * 0.15f
+                val target = when {
+                    dx < -threshold || velocityX < -500f -> startPage + 1
+                    dx > threshold || velocityX > 500f -> startPage - 1
+                    else -> startPage
+                }
+                val handled = super.onTouchEvent(ev)
+                goToPage(target)
+                return handled
+            }
+        }
+        return super.onTouchEvent(ev)
     }
 }
 
@@ -188,11 +207,11 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             setBackgroundColor(Color.BLACK)
         }
-        // Left-to-right: All Apps | Home | Widgets.
-        // Swipe right from Home -> All Apps. Swipe left from Home -> Widgets.
-        strip.addView(buildAllAppsPage(), pageParams(pageWidth))
-        strip.addView(buildHomePage(), pageParams(pageWidth))
+        // Left-to-right: Widgets | Home | All Apps.
+        // From Home, going right -> All Apps; going left -> Widgets.
         strip.addView(buildWidgetsPage(), pageParams(pageWidth))
+        strip.addView(buildHomePage(), pageParams(pageWidth))
+        strip.addView(buildAllAppsPage(), pageParams(pageWidth))
         pager.addView(
             strip,
             ViewGroup.LayoutParams(pageWidth * 3, ViewGroup.LayoutParams.MATCH_PARENT)
