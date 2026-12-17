@@ -27,6 +27,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -341,7 +342,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
-            setPadding(dp(20), dp(20), dp(20), dp(12))
+            setPadding(dp(20), dp(56), dp(20), dp(12))
         }
         val appsTitle = text("Apps  ▾", 24f, bold = true, gravity = Gravity.START)
         val settings = text("Settings", 20f, bold = true, gravity = Gravity.END).apply {
@@ -366,7 +367,6 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(26, 26, 26))
             setPadding(dp(16), dp(12), dp(16), dp(12))
             layoutDirection = View.LAYOUT_DIRECTION_LTR
-            visibility = View.GONE
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -393,7 +393,7 @@ class MainActivity : Activity() {
             isVerticalScrollBarEnabled = true
             // Keep the last apps clear of the navigation tray and search button.
             clipToPadding = false
-            setPadding(0, 0, 0, dp(140))
+            setPadding(0, 0, 0, dp(96))
             setOnItemClickListener { _, _, position, _ ->
                 this@MainActivity.adapter.appAt(position)?.let { launch(it) }
             }
@@ -421,22 +421,6 @@ class MainActivity : Activity() {
             )
         )
 
-        val searchButton = text("⌕", 30f).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.BLACK)
-                setStroke(dp(2), Color.WHITE)
-            }
-            setOnClickListener { toggleSearch() }
-        }
-        root.addView(
-            searchButton,
-            FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.END).apply {
-                // Keep clear of the system navigation tray at the bottom.
-                setMargins(0, 0, dp(24), dp(96))
-            }
-        )
         return root
     }
 
@@ -450,7 +434,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
-            setPadding(dp(20), dp(20), dp(20), dp(12))
+            setPadding(dp(20), dp(56), dp(20), dp(12))
         }
         val title = text("Widgets", 24f, bold = true, gravity = Gravity.START)
         val add = text("+ Add", 20f, bold = true, gravity = Gravity.END).apply {
@@ -736,7 +720,6 @@ class MainActivity : Activity() {
     private fun hideSearch() {
         if (!::searchInput.isInitialized) return
         searchInput.setText("")
-        searchInput.visibility = View.GONE
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(searchInput.windowToken, 0)
     }
@@ -890,9 +873,45 @@ class MainActivity : Activity() {
         val labels = sorted.map {
             it.loadLabel(packageManager)?.toString() ?: it.provider.packageName
         }.toTypedArray()
+        val pickerAdapter = object : ArrayAdapter<String>(
+            this, android.R.layout.simple_list_item_1, labels
+        ) {
+            override fun getView(
+                position: Int, convertView: View?, parent: ViewGroup
+            ): View {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutDirection = View.LAYOUT_DIRECTION_LTR
+                    setPadding(dp(20), dp(10), dp(20), dp(10))
+                }
+                val icon = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    try {
+                        setImageDrawable(
+                            sorted[position].loadIcon(
+                                this@MainActivity,
+                                resources.displayMetrics.densityDpi
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+                row.addView(icon, LinearLayout.LayoutParams(dp(44), dp(44)))
+                row.addView(
+                    text(labels[position], 18f, gravity = Gravity.START).apply {
+                        setPadding(dp(16), 0, 0, 0)
+                    },
+                    LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                )
+                return row
+            }
+        }
         AlertDialog.Builder(this)
             .setTitle("Choose a widget")
-            .setItems(labels) { _, which ->
+            .setAdapter(pickerAdapter) { _, which ->
                 val info = sorted[which]
                 val id = widgetHost.allocateAppWidgetId()
                 pendingWidgetId = id
@@ -1031,7 +1050,7 @@ class MainActivity : Activity() {
             return
         }
         hostView.setAppWidget(id, info)
-        val heightDp = max(info.minHeight, 110)
+        val heightDp = savedWidgetHeight(id) ?: max(info.minHeight, 110)
         val widthDp = (resources.displayMetrics.widthPixels /
             resources.displayMetrics.density).roundToInt() - 32
         val options = Bundle().apply {
@@ -1047,15 +1066,60 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         hostView.updateAppWidgetSize(options, widthDp, heightDp, widthDp, heightDp)
 
-        val wrapper = FrameLayout(this).apply {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
             tag = id
         }
         wrapper.addView(
             hostView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        // Drag handle to resize the widget vertically.
+        val handle = text("↕", 18f, color = Color.rgb(136, 136, 136)).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        var dragStartY = 0f
+        var dragStartHeight = 0
+        handle.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragStartY = event.rawY
+                    dragStartHeight = wrapper.height
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val newHeight = (dragStartHeight + (event.rawY - dragStartY))
+                        .toInt().coerceIn(dp(90), dp(640))
+                    val params = wrapper.layoutParams
+                    params.height = newHeight
+                    wrapper.layoutParams = params
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val height = (wrapper.height / resources.displayMetrics.density)
+                        .roundToInt()
+                    saveWidgetHeight(id, height)
+                    try {
+                        @Suppress("DEPRECATION")
+                        hostView.updateAppWidgetSize(
+                            Bundle(), widthDp, height, widthDp, height
+                        )
+                    } catch (_: Exception) {
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        wrapper.addView(
+            handle,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
         val removeListener = View.OnLongClickListener {
@@ -1068,7 +1132,7 @@ class MainActivity : Activity() {
         widgetContainer.addView(
             wrapper,
             LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp + 28)
             ).apply { setMargins(dp(16), dp(8), dp(16), dp(8)) }
         )
         // Ask the provider to push fresh RemoteViews into the new host view.
@@ -1080,6 +1144,25 @@ class MainActivity : Activity() {
             sendBroadcast(update)
         } catch (_: Exception) {
         }
+    }
+
+    private fun savedWidgetHeight(id: Int): Int? {
+        val raw = prefs.getString(KEY_WIDGET_HEIGHTS, "") ?: ""
+        for (part in raw.split(",")) {
+            val pieces = part.split(":")
+            if (pieces.size == 2 && pieces[0].toIntOrNull() == id) {
+                return pieces[1].toIntOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun saveWidgetHeight(id: Int, heightDp: Int) {
+        val raw = prefs.getString(KEY_WIDGET_HEIGHTS, "") ?: ""
+        val entries = raw.split(",").filter {
+            it.isNotBlank() && it.substringBefore(":").toIntOrNull() != id
+        } + "$id:$heightDp"
+        prefs.edit().putString(KEY_WIDGET_HEIGHTS, entries.joinToString(",")).apply()
     }
 
     private fun confirmRemoveWidget(id: Int, wrapper: View) {
@@ -1102,6 +1185,7 @@ class MainActivity : Activity() {
         private const val PREFS = "launcher"
         private const val KEY_FAVORITES = "favorites"
         private const val KEY_WIDGETS = "widget_ids"
+        private const val KEY_WIDGET_HEIGHTS = "widget_heights"
         private const val PAGE_HOME = 1
         private const val WIDGET_HOST_ID = 1024
         private const val REQUEST_PICK_WIDGET = 1001
