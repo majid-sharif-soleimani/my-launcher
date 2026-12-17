@@ -1,0 +1,900 @@
+package com.majid.mylauncher
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetHostView
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/** Horizontal pager with page snapping. Inner vertical scrollers keep working. */
+class PagerScrollView(context: Context) : HorizontalScrollView(context) {
+    var pageWidth: Int = 0
+
+    fun currentPage(): Int =
+        if (pageWidth == 0) 1 else (scrollX.toFloat() / pageWidth).roundToInt().coerceIn(0, 2)
+
+    fun goToPage(page: Int, smooth: Boolean = true) {
+        if (pageWidth == 0) return
+        val x = page.coerceIn(0, 2) * pageWidth
+        if (smooth) smoothScrollTo(x, 0) else scrollTo(x, 0)
+    }
+
+    override fun fling(velocityX: Int) {
+        if (pageWidth == 0) {
+            super.fling(velocityX)
+            return
+        }
+        val current = currentPage()
+        val target = when {
+            velocityX > 400 -> current + 1
+            velocityX < -400 -> current - 1
+            else -> current
+        }
+        goToPage(target)
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        val handled = super.onTouchEvent(ev)
+        if (ev.action == MotionEvent.ACTION_UP || ev.action == MotionEvent.ACTION_CANCEL) {
+            post { goToPage(currentPage()) }
+        }
+        return handled
+    }
+}
+
+data class AppInfo(val label: String, val packageName: String, val className: String)
+
+private sealed class AppRowItem {
+    data class AppRow(val app: AppInfo) : AppRowItem()
+    object Divider : AppRowItem()
+}
+
+class MainActivity : Activity() {
+
+    private lateinit var prefs: SharedPreferences
+    private lateinit var pager: PagerScrollView
+    private lateinit var clockView: TextView
+    private lateinit var dateView: TextView
+    private lateinit var favoritesContainer: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var adapter: AppsAdapter
+    private lateinit var widgetContainer: LinearLayout
+    private lateinit var widgetEmptyView: TextView
+    private lateinit var widgetHost: AppWidgetHost
+    private lateinit var widgetManager: AppWidgetManager
+
+    private var allApps: List<AppInfo> = emptyList()
+    private var favorites: MutableList<String> = mutableListOf()
+    private var pendingWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID
+    private val iconCache = mutableMapOf<String, Drawable?>()
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val clockRunnable = object : Runnable {
+        override fun run() {
+            updateClock()
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        widgetManager = AppWidgetManager.getInstance(this)
+        widgetHost = AppWidgetHost(this, WIDGET_HOST_ID)
+        buildUi()
+        restoreWidgets()
+        loadApps()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        try {
+            widgetHost.startListening()
+        } catch (_: Exception) {
+        }
+        handler.post(clockRunnable)
+    }
+
+    override fun onStop() {
+        handler.removeCallbacks(clockRunnable)
+        try {
+            widgetHost.stopListening()
+        } catch (_: Exception) {
+        }
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        hideSearch()
+        pager.post { pager.goToPage(PAGE_HOME, smooth = false) }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (pager.currentPage() != PAGE_HOME) {
+            hideSearch()
+            pager.goToPage(PAGE_HOME)
+        }
+        // On the home page, Back does nothing (we are the launcher).
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    private fun text(
+        value: String,
+        sizeSp: Float,
+        color: Int = Color.WHITE,
+        bold: Boolean = false,
+        gravity: Int = Gravity.CENTER
+    ): TextView = TextView(this).apply {
+        text = value
+        textSize = sizeSp
+        setTextColor(color)
+        this.gravity = gravity
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+        layoutDirection = View.LAYOUT_DIRECTION_LTR
+    }
+
+    private fun buildUi() {
+        val pageWidth = resources.displayMetrics.widthPixels
+        pager = PagerScrollView(this).apply {
+            this.pageWidth = pageWidth
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setBackgroundColor(Color.BLACK)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setBackgroundColor(Color.BLACK)
+        }
+        // Left-to-right: All Apps | Home | Widgets.
+        // Swipe right from Home -> All Apps. Swipe left from Home -> Widgets.
+        strip.addView(buildAllAppsPage(), pageParams(pageWidth))
+        strip.addView(buildHomePage(), pageParams(pageWidth))
+        strip.addView(buildWidgetsPage(), pageParams(pageWidth))
+        pager.addView(
+            strip,
+            ViewGroup.LayoutParams(pageWidth * 3, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        setContentView(pager)
+        pager.post { pager.goToPage(PAGE_HOME, smooth = false) }
+    }
+
+    private fun pageParams(width: Int) =
+        LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.MATCH_PARENT)
+
+    private fun buildHomePage(): View {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.BLACK)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setPadding(dp(24), dp(72), dp(24), dp(32))
+        }
+        clockView = text("", 44f, bold = true)
+        dateView = text("", 18f, color = Color.rgb(204, 204, 204))
+        column.addView(clockView)
+        column.addView(dateView)
+        column.addView(View(this), LinearLayout.LayoutParams(1, dp(56)))
+
+        favoritesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        column.addView(
+            favoritesContainer,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        column.addView(View(this), LinearLayout.LayoutParams(1, dp(40)))
+
+        val edit = text("Edit", 16f, color = Color.rgb(136, 136, 136)).apply {
+            setPadding(dp(24), dp(12), dp(24), dp(12))
+            setOnClickListener { showFavoritesPicker() }
+        }
+        column.addView(edit)
+        column.setOnLongClickListener {
+            showFavoritesPicker()
+            true
+        }
+
+        return ScrollView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            isFillViewport = true
+            addView(
+                column,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+    }
+
+    private fun buildAllAppsPage(): View {
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setPadding(dp(20), dp(20), dp(20), dp(12))
+        }
+        val appsTitle = text("Apps  ▾", 24f, bold = true, gravity = Gravity.START)
+        val settings = text("Settings", 20f, bold = true, gravity = Gravity.END).apply {
+            setPadding(dp(16), dp(8), 0, dp(8))
+            setOnClickListener { showFavoritesPicker() }
+        }
+        header.addView(
+            appsTitle,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        header.addView(settings)
+        column.addView(header)
+
+        searchInput = EditText(this).apply {
+            hint = "Search apps"
+            setHintTextColor(Color.rgb(136, 136, 136))
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setSingleLine(true)
+            setBackgroundColor(Color.rgb(26, 26, 26))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            visibility = View.GONE
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    adapter.rebuild(s?.toString().orEmpty())
+                }
+            })
+        }
+        column.addView(
+            searchInput,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(16), 0, dp(16), dp(8)) }
+        )
+
+        adapter = AppsAdapter()
+        val list = ListView(this).apply {
+            this.adapter = this@MainActivity.adapter
+            divider = null
+            dividerHeight = 0
+            setBackgroundColor(Color.BLACK)
+            cacheColorHint = Color.TRANSPARENT
+            isVerticalScrollBarEnabled = true
+            setOnItemClickListener { _, _, position, _ ->
+                adapter.appAt(position)?.let { launch(it) }
+            }
+        }
+        column.addView(
+            list,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        root.addView(
+            column,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val searchButton = text("⌕", 30f).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.BLACK)
+                setStroke(dp(2), Color.WHITE)
+            }
+            setOnClickListener { toggleSearch() }
+        }
+        root.addView(
+            searchButton,
+            FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(24), dp(32))
+            }
+        )
+        return root
+    }
+
+    private fun buildWidgetsPage(): View {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setPadding(dp(20), dp(20), dp(20), dp(12))
+        }
+        val title = text("Widgets", 24f, bold = true, gravity = Gravity.START)
+        val add = text("+ Add", 20f, bold = true, gravity = Gravity.END).apply {
+            setPadding(dp(16), dp(8), 0, dp(8))
+            setOnClickListener { pickWidget() }
+        }
+        header.addView(
+            title,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        header.addView(add)
+        column.addView(header)
+
+        widgetEmptyView = text(
+            "No widgets yet.\nTap + Add to choose a widget.\nLong-press a widget to remove it.",
+            17f,
+            color = Color.rgb(170, 170, 170)
+        ).apply { setPadding(dp(24), dp(48), dp(24), dp(24)) }
+        column.addView(widgetEmptyView)
+
+        widgetContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(
+                widgetContainer,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        column.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+        return column
+    }
+
+    // --------------------------------------------------------------- Clock
+
+    private fun updateClock() {
+        val now = Date()
+        clockView.text = SimpleDateFormat("h:mm a", Locale.US).format(now)
+        dateView.text = SimpleDateFormat("EEE, MMM d", Locale.US).format(now)
+    }
+
+    // ---------------------------------------------------------------- Apps
+
+    private fun loadApps() {
+        Thread {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = try {
+                packageManager.queryIntentActivities(intent, 0)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val byPackage = linkedMapOf<String, AppInfo>()
+            for (info in resolved) {
+                val activity = info.activityInfo ?: continue
+                val pkg = activity.packageName ?: continue
+                if (pkg == packageName || byPackage.containsKey(pkg)) continue
+                val label = info.loadLabel(packageManager)?.toString()?.trim()
+                    .takeUnless { it.isNullOrEmpty() } ?: pkg
+                byPackage[pkg] = AppInfo(label, pkg, activity.name)
+            }
+            val apps = byPackage.values.sortedWith(
+                compareBy(String.CASE_INSENSITIVE_ORDER) { it.label }
+            )
+            runOnUiThread {
+                allApps = apps
+                favorites = loadFavorites(apps)
+                rebuildHome()
+                adapter.rebuild(searchInput.text?.toString().orEmpty())
+            }
+        }.start()
+    }
+
+    private fun loadFavorites(apps: List<AppInfo>): MutableList<String> {
+        val installed = apps.map { it.packageName }.toSet()
+        val saved = prefs.getString(KEY_FAVORITES, null)
+        if (saved != null) {
+            return saved.split("\n").filter { it in installed }.toMutableList()
+        }
+        val defaults = mutableListOf<String>()
+        for (group in DEFAULT_GROUPS) {
+            val found = group.firstOrNull { it in installed }
+            if (found != null) defaults.add(found)
+        }
+        if (defaults.isEmpty()) {
+            defaults.addAll(apps.take(7).map { it.packageName })
+        }
+        saveFavorites(defaults)
+        return defaults
+    }
+
+    private fun saveFavorites(list: List<String>) {
+        prefs.edit().putString(KEY_FAVORITES, list.joinToString("\n")).apply()
+    }
+
+    private fun rebuildHome() {
+        favoritesContainer.removeAllViews()
+        val byPackage = allApps.associateBy { it.packageName }
+        val favoriteApps = favorites.mapNotNull { byPackage[it] }
+        if (favoriteApps.isEmpty()) {
+            favoritesContainer.addView(
+                text(
+                    "No favorite apps yet.\nTap Edit to choose.",
+                    20f,
+                    color = Color.rgb(170, 170, 170)
+                ).apply { setPadding(0, dp(24), 0, dp(24)) }
+            )
+            return
+        }
+        for (app in favoriteApps) {
+            val item = text(app.label, 38f).apply {
+                setPadding(dp(16), dp(16), dp(16), dp(16))
+                setOnClickListener { launch(app) }
+                setOnLongClickListener {
+                    showFavoritesPicker()
+                    true
+                }
+            }
+            favoritesContainer.addView(
+                item,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+    }
+
+    private fun showFavoritesPicker() {
+        if (allApps.isEmpty()) {
+            Toast.makeText(this, "Apps are still loading", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = allApps.map { it.label }.toTypedArray()
+        val checked = BooleanArray(allApps.size) { i ->
+            allApps[i].packageName in favorites
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Choose home apps")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("Save") { _, _ ->
+                val selected = allApps.filterIndexed { i, _ -> checked[i] }
+                    .map { it.packageName }
+                // Keep the previous order for apps that stayed selected,
+                // then append newly selected apps in list order.
+                val reordered = favorites.filter { it in selected } +
+                    selected.filter { it !in favorites }
+                favorites = reordered.toMutableList()
+                saveFavorites(favorites)
+                rebuildHome()
+                adapter.rebuild(searchInput.text?.toString().orEmpty())
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun launch(app: AppInfo) {
+        try {
+            val intent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                component = ComponentName(app.packageName, app.className)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not open ${app.label}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun toggleSearch() {
+        if (searchInput.visibility == View.VISIBLE) {
+            hideSearch()
+        } else {
+            searchInput.visibility = View.VISIBLE
+            searchInput.requestFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun hideSearch() {
+        if (!::searchInput.isInitialized) return
+        searchInput.setText("")
+        searchInput.visibility = View.GONE
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(searchInput.windowToken, 0)
+    }
+
+    private fun iconFor(app: AppInfo): Drawable? {
+        if (iconCache.containsKey(app.packageName)) return iconCache[app.packageName]
+        val icon = try {
+            packageManager.getActivityIcon(ComponentName(app.packageName, app.className))
+        } catch (_: Exception) {
+            try {
+                packageManager.getApplicationIcon(app.packageName)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        iconCache[app.packageName] = icon
+        return icon
+    }
+
+    private inner class AppsAdapter : BaseAdapter() {
+        private var rows: List<AppRowItem> = emptyList()
+
+        fun rebuild(query: String) {
+            val q = query.trim()
+            rows = if (q.isEmpty()) {
+                val byPackage = allApps.associateBy { it.packageName }
+                val pinned = favorites.mapNotNull { byPackage[it] }
+                val rest = allApps.filter { it.packageName !in favorites }
+                pinned.map { AppRowItem.AppRow(it) } + AppRowItem.Divider +
+                    rest.map { AppRowItem.AppRow(it) }
+            } else {
+                allApps.filter {
+                    it.label.contains(q, ignoreCase = true) ||
+                        it.packageName.contains(q, ignoreCase = true)
+                }.map { AppRowItem.AppRow(it) }
+            }
+            notifyDataSetChanged()
+        }
+
+        fun appAt(position: Int): AppInfo? =
+            (rows.getOrNull(position) as? AppRowItem.AppRow)?.app
+
+        override fun getCount(): Int = rows.size
+        override fun getItem(position: Int): Any = rows[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun isEnabled(position: Int): Boolean = rows[position] is AppRowItem.AppRow
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            return when (val row = rows[position]) {
+                is AppRowItem.Divider -> buildDivider()
+                is AppRowItem.AppRow -> buildAppRow(row.app)
+            }
+        }
+
+        private fun buildDivider(): View {
+            val column = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                setBackgroundColor(Color.BLACK)
+                setPadding(dp(20), dp(16), dp(20), dp(4))
+            }
+            column.addView(
+                View(this@MainActivity).apply {
+                    setBackgroundColor(Color.rgb(68, 68, 68))
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+            )
+            // The list below is alphabetical, so label it honestly.
+            column.addView(
+                text("All apps", 14f, color = Color.rgb(136, 136, 136), gravity = Gravity.END)
+                    .apply { setPadding(0, dp(6), 0, 0) }
+            )
+            return column
+        }
+
+        private fun buildAppRow(app: AppInfo): View {
+            // Every row is left-aligned: icon on the left, name after it,
+            // including Persian/Arabic-script names.
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                setBackgroundColor(Color.BLACK)
+                setPadding(dp(20), dp(10), dp(20), dp(10))
+            }
+            val icon = ImageView(this@MainActivity).apply {
+                setImageDrawable(iconFor(app))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            row.addView(icon, LinearLayout.LayoutParams(dp(48), dp(48)))
+            val label = text(app.label, 22f, gravity = Gravity.START or Gravity.CENTER_VERTICAL)
+                .apply {
+                    textDirection = View.TEXT_DIRECTION_LTR
+                    setPadding(dp(16), 0, 0, 0)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+            row.addView(
+                label,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            return row
+        }
+    }
+
+    // -------------------------------------------------------------- Widgets
+
+    private fun savedWidgetIds(): MutableList<Int> {
+        val raw = prefs.getString(KEY_WIDGETS, "") ?: ""
+        return raw.split(",").mapNotNull { it.trim().toIntOrNull() }.toMutableList()
+    }
+
+    private fun saveWidgetIds(ids: List<Int>) {
+        prefs.edit().putString(KEY_WIDGETS, ids.joinToString(",")).apply()
+    }
+
+    private fun restoreWidgets() {
+        val ids = savedWidgetIds()
+        val valid = mutableListOf<Int>()
+        for (id in ids) {
+            val info = widgetManager.getAppWidgetInfo(id)
+            if (info == null) {
+                try {
+                    widgetHost.deleteAppWidgetId(id)
+                } catch (_: Exception) {
+                }
+            } else {
+                valid.add(id)
+                addWidgetView(id)
+            }
+        }
+        if (valid.size != ids.size) saveWidgetIds(valid)
+        updateWidgetEmpty()
+    }
+
+    private fun updateWidgetEmpty() {
+        widgetEmptyView.visibility =
+            if (widgetContainer.childCount == 0) View.VISIBLE else View.GONE
+    }
+
+    private fun pickWidget() {
+        val id = widgetHost.allocateAppWidgetId()
+        pendingWidgetId = id
+        val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).apply {
+            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_PICK_WIDGET)
+        } catch (_: Exception) {
+            discardPendingWidget()
+            Toast.makeText(this, "No widget picker available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun discardPendingWidget() {
+        if (pendingWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            try {
+                widgetHost.deleteAppWidgetId(pendingWidgetId)
+            } catch (_: Exception) {
+            }
+            pendingWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val id = data?.getIntExtra(
+            AppWidgetManager.EXTRA_APPWIDGET_ID,
+            AppWidgetManager.INVALID_APPWIDGET_ID
+        ) ?: pendingWidgetId
+        when (requestCode) {
+            REQUEST_PICK_WIDGET -> {
+                if (resultCode != RESULT_OK || id == AppWidgetManager.INVALID_APPWIDGET_ID) {
+                    discardPendingWidget()
+                    return
+                }
+                pendingWidgetId = id
+                val info = widgetManager.getAppWidgetInfo(id)
+                if (info == null) {
+                    discardPendingWidget()
+                    return
+                }
+                if (widgetManager.bindAppWidgetIdIfAllowed(id, info.provider)) {
+                    configureOrFinish(id)
+                } else {
+                    val bindIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                    }
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(bindIntent, REQUEST_BIND_WIDGET)
+                    } catch (_: Exception) {
+                        discardPendingWidget()
+                    }
+                }
+            }
+            REQUEST_BIND_WIDGET -> {
+                if (resultCode == RESULT_OK && id != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                    pendingWidgetId = id
+                    configureOrFinish(id)
+                } else {
+                    discardPendingWidget()
+                }
+            }
+            REQUEST_CONFIGURE_WIDGET -> {
+                if (resultCode == RESULT_OK && id != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                    finishAddWidget(id)
+                } else {
+                    discardPendingWidget()
+                }
+            }
+        }
+    }
+
+    private fun configureOrFinish(id: Int) {
+        val info = widgetManager.getAppWidgetInfo(id)
+        if (info == null) {
+            discardPendingWidget()
+            return
+        }
+        val configure = info.configure
+        if (configure != null) {
+            val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                component = configure
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+            }
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQUEST_CONFIGURE_WIDGET)
+                return
+            } catch (_: Exception) {
+                // Fall through and add without configuration.
+            }
+        }
+        finishAddWidget(id)
+    }
+
+    private fun finishAddWidget(id: Int) {
+        pendingWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID
+        val ids = savedWidgetIds()
+        if (id !in ids) {
+            ids.add(id)
+            saveWidgetIds(ids)
+        }
+        addWidgetView(id)
+        updateWidgetEmpty()
+    }
+
+    private fun addWidgetView(id: Int) {
+        val info = widgetManager.getAppWidgetInfo(id) ?: return
+        val hostView: AppWidgetHostView = try {
+            widgetHost.createView(this, id, info)
+        } catch (_: Exception) {
+            return
+        }
+        hostView.setAppWidget(id, info)
+        val heightDp = max(info.minHeight, 110)
+        val widthDp = (resources.displayMetrics.widthPixels /
+            resources.displayMetrics.density).roundToInt() - 32
+        @Suppress("DEPRECATION")
+        hostView.updateAppWidgetSize(Bundle(), widthDp, heightDp, widthDp, heightDp)
+
+        val wrapper = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            tag = id
+        }
+        wrapper.addView(
+            hostView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        val removeListener = View.OnLongClickListener {
+            confirmRemoveWidget(id, wrapper)
+            true
+        }
+        wrapper.setOnLongClickListener(removeListener)
+        hostView.setOnLongClickListener(removeListener)
+
+        widgetContainer.addView(
+            wrapper,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)
+            ).apply { setMargins(dp(16), dp(8), dp(16), dp(8)) }
+        )
+    }
+
+    private fun confirmRemoveWidget(id: Int, wrapper: View) {
+        AlertDialog.Builder(this)
+            .setTitle("Remove widget?")
+            .setPositiveButton("Remove") { _, _ ->
+                widgetContainer.removeView(wrapper)
+                try {
+                    widgetHost.deleteAppWidgetId(id)
+                } catch (_: Exception) {
+                }
+                saveWidgetIds(savedWidgetIds().filter { it != id })
+                updateWidgetEmpty()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    companion object {
+        private const val PREFS = "launcher"
+        private const val KEY_FAVORITES = "favorites"
+        private const val KEY_WIDGETS = "widget_ids"
+        private const val PAGE_HOME = 1
+        private const val WIDGET_HOST_ID = 1024
+        private const val REQUEST_PICK_WIDGET = 1001
+        private const val REQUEST_BIND_WIDGET = 1002
+        private const val REQUEST_CONFIGURE_WIDGET = 1003
+
+        // Preferred home apps, in order. Each inner list is one slot with
+        // fallbacks (e.g. different messaging / dialer packages).
+        private val DEFAULT_GROUPS: List<List<String>> = listOf(
+            listOf("com.android.chrome"),
+            listOf("com.google.android.gm"),
+            listOf("com.bankid.bus"),
+            listOf("com.openai.chatgpt"),
+            listOf("com.google.android.apps.maps"),
+            listOf(
+                "com.google.android.apps.messaging",
+                "com.samsung.android.messaging",
+                "com.android.mms"
+            ),
+            listOf(
+                "com.google.android.dialer",
+                "com.samsung.android.dialer",
+                "com.android.dialer"
+            )
+        )
+    }
+}
