@@ -345,15 +345,10 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(56), dp(20), dp(12))
         }
         val appsTitle = text("Apps  ▾", 24f, bold = true, gravity = Gravity.START)
-        val settings = text("Settings", 20f, bold = true, gravity = Gravity.END).apply {
-            setPadding(dp(16), dp(8), 0, dp(8))
-            setOnClickListener { showFavoritesPicker() }
-        }
         header.addView(
             appsTitle,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        header.addView(settings)
         column.addView(header)
 
         searchInput = EditText(this).apply {
@@ -451,7 +446,7 @@ class MainActivity : Activity() {
         column.addView(header)
 
         widgetEmptyView = text(
-            "No widgets yet.\nTap + Add to choose a widget.\nLong-press a widget to remove it.",
+            "No widgets yet.\nTap + Add to choose a widget.\nTap ✕ above a widget to remove it.",
             17f,
             color = Color.rgb(170, 170, 170)
         ).apply { setPadding(dp(24), dp(48), dp(24), dp(24)) }
@@ -460,9 +455,12 @@ class MainActivity : Activity() {
         widgetContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
+            // Let the last widget scroll fully clear of the navigation tray.
+            setPadding(0, 0, 0, dp(96))
         }
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.BLACK)
+            clipToPadding = false
             addView(
                 widgetContainer,
                 ViewGroup.LayoutParams(
@@ -1074,6 +1072,15 @@ class MainActivity : Activity() {
         Toast.makeText(this, "Widget added", Toast.LENGTH_SHORT).show()
     }
 
+    private fun maxWidgetHeightDp(): Int {
+        val screenDp = (resources.displayMetrics.heightPixels /
+            resources.displayMetrics.density).roundToInt()
+        // Reserve room for the page header, the control bar above the
+        // widget, its margins, and the navigation tray, so a widget and
+        // its controls always fit on screen together.
+        return (screenDp - 280).coerceAtLeast(240)
+    }
+
     private fun addWidgetView(id: Int) {
         // Avoid adding the same widget twice.
         for (i in 0 until widgetContainer.childCount) {
@@ -1090,7 +1097,8 @@ class MainActivity : Activity() {
             return
         }
         hostView.setAppWidget(id, info)
-        val heightDp = savedWidgetHeight(id) ?: max(info.minHeight, 110)
+        val heightDp = (savedWidgetHeight(id) ?: max(info.minHeight, 110))
+            .coerceIn(90, maxWidgetHeightDp())
         val widthDp = (resources.displayMetrics.widthPixels /
             resources.displayMetrics.density).roundToInt() - 32
         val options = Bundle().apply {
@@ -1111,16 +1119,12 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             tag = id
         }
-        wrapper.addView(
-            hostView,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        )
-        // Drag handle to resize the widget vertically.
+        // Controls sit above the widget, never below it: however tall the
+        // widget gets, its resize handle and remove button stay reachable
+        // at the top instead of falling off the bottom of the screen.
         val handle = text("↕", 18f, color = Color.rgb(136, 136, 136)).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(2), 0, dp(2))
+            setPadding(0, dp(6), 0, dp(6))
         }
         var dragStartY = 0f
         var dragStartHeight = 0
@@ -1128,20 +1132,20 @@ class MainActivity : Activity() {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     dragStartY = event.rawY
-                    dragStartHeight = wrapper.height
+                    dragStartHeight = hostView.height
                     view.parent?.requestDisallowInterceptTouchEvent(true)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val newHeight = (dragStartHeight + (event.rawY - dragStartY))
-                        .toInt().coerceIn(dp(90), dp(640))
-                    val params = wrapper.layoutParams
+                        .toInt().coerceIn(dp(90), dp(maxWidgetHeightDp()))
+                    val params = hostView.layoutParams
                     params.height = newHeight
-                    wrapper.layoutParams = params
+                    hostView.layoutParams = params
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val height = (wrapper.height / resources.displayMetrics.density)
+                    val height = (hostView.height / resources.displayMetrics.density)
                         .roundToInt()
                     saveWidgetHeight(id, height)
                     try {
@@ -1178,6 +1182,12 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
+        wrapper.addView(
+            hostView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)
+            )
+        )
         val removeListener = View.OnLongClickListener {
             confirmRemoveWidget(id, wrapper)
             true
@@ -1188,7 +1198,8 @@ class MainActivity : Activity() {
         widgetContainer.addView(
             wrapper,
             LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp + 28)
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(dp(16), dp(8), dp(16), dp(8)) }
         )
         // Ask the provider to push fresh RemoteViews into the new host view.
