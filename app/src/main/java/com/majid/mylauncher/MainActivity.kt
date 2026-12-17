@@ -281,22 +281,8 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             setPadding(dp(24), dp(72), dp(24), dp(32))
         }
-        clockView = text("", 44f, bold = true).apply {
-            setPadding(dp(24), dp(8), dp(24), dp(4))
-            setOnClickListener { openDefaultApp(KEY_CLOCK_APP, "Choose clock app") }
-            setOnLongClickListener {
-                chooseDefaultApp(KEY_CLOCK_APP, "Choose clock app")
-                true
-            }
-        }
-        dateView = text("", 18f, color = Color.rgb(204, 204, 204)).apply {
-            setPadding(dp(24), dp(4), dp(24), dp(8))
-            setOnClickListener { openDefaultApp(KEY_CALENDAR_APP, "Choose calendar app") }
-            setOnLongClickListener {
-                chooseDefaultApp(KEY_CALENDAR_APP, "Choose calendar app")
-                true
-            }
-        }
+        clockView = text("", 44f, bold = true)
+        dateView = text("", 18f, color = Color.rgb(204, 204, 204))
         column.addView(clockView)
         column.addView(dateView)
         column.addView(View(this), LinearLayout.LayoutParams(1, dp(56)))
@@ -911,8 +897,21 @@ class MainActivity : Activity() {
         val sorted = providers.sortedBy {
             it.loadLabel(packageManager)?.toString()?.lowercase() ?: ""
         }
-        val labels = sorted.map {
-            it.loadLabel(packageManager)?.toString() ?: it.provider.packageName
+        val labels = sorted.map { info ->
+            val widgetLabel = info.loadLabel(packageManager)?.toString()
+                ?: info.provider.packageName
+            val appLabel = try {
+                packageManager.getApplicationLabel(
+                    packageManager.getApplicationInfo(info.provider.packageName, 0)
+                ).toString()
+            } catch (_: Exception) {
+                info.provider.packageName
+            }
+            if (appLabel.equals(widgetLabel, ignoreCase = true)) {
+                widgetLabel
+            } else {
+                "$widgetLabel · $appLabel"
+            }
         }.toTypedArray()
         val pickerAdapter = object : ArrayAdapter<String>(
             this, android.R.layout.simple_list_item_1, labels
@@ -1157,8 +1156,24 @@ class MainActivity : Activity() {
                 else -> false
             }
         }
-        wrapper.addView(
+        val handleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        handleRow.addView(
             handle,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val removeButton = text("✕", 18f, color = Color.rgb(170, 170, 170)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(6), dp(20), dp(6))
+            isClickable = true
+            setOnClickListener { confirmRemoveWidget(id, wrapper) }
+        }
+        handleRow.addView(removeButton)
+        wrapper.addView(
+            handleRow,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
