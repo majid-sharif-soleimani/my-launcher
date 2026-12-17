@@ -15,7 +15,9 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
+import android.net.Uri
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -135,6 +137,12 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         widgetManager = AppWidgetManager.getInstance(this)
         widgetHost = AppWidgetHost(this, WIDGET_HOST_ID)
+        // Start listening before creating any widget views; otherwise the
+        // host view can stay empty because it never receives RemoteViews.
+        try {
+            widgetHost.startListening()
+        } catch (_: Exception) {
+        }
         buildUi()
         restoreWidgets()
         loadApps()
@@ -252,17 +260,21 @@ class MainActivity : Activity() {
 
         val edit = text("Edit", 16f, color = Color.rgb(136, 136, 136)).apply {
             setPadding(dp(24), dp(12), dp(24), dp(12))
-            setOnClickListener { showFavoritesPicker() }
+            setOnClickListener { showHomeEditMenu() }
         }
         column.addView(edit)
         column.setOnLongClickListener {
-            showFavoritesPicker()
+            showHomeEditMenu()
             true
         }
 
         return ScrollView(this).apply {
             setBackgroundColor(Color.BLACK)
             isFillViewport = true
+            // No list look on Home: hide the scrollbar entirely. The page
+            // only scrolls if the favorites ever exceed the screen height.
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             addView(
                 column,
                 ViewGroup.LayoutParams(
@@ -338,8 +350,20 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             cacheColorHint = Color.TRANSPARENT
             isVerticalScrollBarEnabled = true
+            // Keep the last apps clear of the navigation tray and search button.
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(140))
             setOnItemClickListener { _, _, position, _ ->
                 this@MainActivity.adapter.appAt(position)?.let { launch(it) }
+            }
+            setOnItemLongClickListener { _, _, position, _ ->
+                val app = this@MainActivity.adapter.appAt(position)
+                if (app != null) {
+                    openAppInfo(app)
+                    true
+                } else {
+                    false
+                }
             }
         }
         column.addView(
@@ -368,7 +392,8 @@ class MainActivity : Activity() {
         root.addView(
             searchButton,
             FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.END).apply {
-                setMargins(0, 0, dp(24), dp(32))
+                // Keep clear of the system navigation tray at the bottom.
+                setMargins(0, 0, dp(24), dp(96))
             }
         )
         return root
@@ -520,6 +545,96 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun openAppInfo(app: AppInfo) {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", app.packageName, null)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not open app info", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showHomeEditMenu() {
+        AlertDialog.Builder(this)
+            .setTitle("Home apps")
+            .setItems(arrayOf("Choose apps", "Reorder apps")) { _, which ->
+                if (which == 0) showFavoritesPicker() else showReorderDialog()
+            }
+            .show()
+    }
+
+    private fun showReorderDialog() {
+        val byPackage = allApps.associateBy { it.packageName }
+        val order = favorites.filter { it in byPackage }.toMutableList()
+        if (order.isEmpty()) {
+            Toast.makeText(this, "No home apps yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        lateinit var render: () -> Unit
+        render = {
+            container.removeAllViews()
+            order.forEachIndexed { index, pkg ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutDirection = View.LAYOUT_DIRECTION_LTR
+                }
+                row.addView(
+                    text(byPackage[pkg]?.label ?: pkg, 18f, gravity = Gravity.START),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                val up = text("↑", 22f).apply {
+                    setPadding(dp(16), dp(8), dp(16), dp(8))
+                    isEnabled = index > 0
+                    alpha = if (index > 0) 1f else 0.3f
+                    setOnClickListener {
+                        if (index > 0) {
+                            val tmp = order[index - 1]
+                            order[index - 1] = order[index]
+                            order[index] = tmp
+                            render()
+                        }
+                    }
+                }
+                val down = text("↓", 22f).apply {
+                    setPadding(dp(16), dp(8), dp(16), dp(8))
+                    isEnabled = index < order.lastIndex
+                    alpha = if (index < order.lastIndex) 1f else 0.3f
+                    setOnClickListener {
+                        if (index < order.lastIndex) {
+                            val tmp = order[index + 1]
+                            order[index + 1] = order[index]
+                            order[index] = tmp
+                            render()
+                        }
+                    }
+                }
+                row.addView(up)
+                row.addView(down)
+                container.addView(row)
+            }
+        }
+        render()
+        val scroll = ScrollView(this).apply { addView(container) }
+        AlertDialog.Builder(this)
+            .setTitle("Reorder home apps")
+            .setView(scroll)
+            .setPositiveButton("Save") { _, _ ->
+                favorites = order
+                saveFavorites(favorites)
+                rebuildHome()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showFavoritesPicker() {
         if (allApps.isEmpty()) {
             Toast.makeText(this, "Apps are still loading", Toast.LENGTH_SHORT).show()
@@ -604,11 +719,7 @@ class MainActivity : Activity() {
         fun rebuild(query: String) {
             val q = query.trim()
             rows = if (q.isEmpty()) {
-                val byPackage = allApps.associateBy { it.packageName }
-                val pinned = favorites.mapNotNull { byPackage[it] }
-                val rest = allApps.filter { it.packageName !in favorites }
-                pinned.map { AppRowItem.AppRow(it) } + AppRowItem.Divider +
-                    rest.map { AppRowItem.AppRow(it) }
+                allApps.map { AppRowItem.AppRow(it) }
             } else {
                 allApps.filter {
                     it.label.contains(q, ignoreCase = true) ||
@@ -831,6 +942,14 @@ class MainActivity : Activity() {
     }
 
     private fun addWidgetView(id: Int) {
+        // Avoid adding the same widget twice.
+        for (i in 0 until widgetContainer.childCount) {
+            if (widgetContainer.getChildAt(i).tag == id) return
+        }
+        try {
+            widgetHost.startListening()
+        } catch (_: Exception) {
+        }
         val info = widgetManager.getAppWidgetInfo(id) ?: return
         val hostView: AppWidgetHostView = try {
             widgetHost.createView(this, id, info)
@@ -868,6 +987,15 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)
             ).apply { setMargins(dp(16), dp(8), dp(16), dp(8)) }
         )
+        // Ask the provider to push fresh RemoteViews into the new host view.
+        try {
+            val update = Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE).apply {
+                component = info.provider
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, intArrayOf(id))
+            }
+            sendBroadcast(update)
+        } catch (_: Exception) {
+        }
     }
 
     private fun confirmRemoveWidget(id: Int, wrapper: View) {
