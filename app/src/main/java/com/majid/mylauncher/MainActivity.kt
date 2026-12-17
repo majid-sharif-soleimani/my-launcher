@@ -281,8 +281,22 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             setPadding(dp(24), dp(72), dp(24), dp(32))
         }
-        clockView = text("", 44f, bold = true)
-        dateView = text("", 18f, color = Color.rgb(204, 204, 204))
+        clockView = text("", 44f, bold = true).apply {
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            setOnClickListener { openDefaultApp(KEY_CLOCK_APP, "Choose clock app") }
+            setOnLongClickListener {
+                chooseDefaultApp(KEY_CLOCK_APP, "Choose clock app")
+                true
+            }
+        }
+        dateView = text("", 18f, color = Color.rgb(204, 204, 204)).apply {
+            setPadding(dp(24), dp(4), dp(24), dp(8))
+            setOnClickListener { openDefaultApp(KEY_CALENDAR_APP, "Choose calendar app") }
+            setOnLongClickListener {
+                chooseDefaultApp(KEY_CALENDAR_APP, "Choose calendar app")
+                true
+            }
+        }
         column.addView(clockView)
         column.addView(dateView)
         column.addView(View(this), LinearLayout.LayoutParams(1, dp(56)))
@@ -570,6 +584,33 @@ class MainActivity : Activity() {
                 )
             )
         }
+    }
+
+    private fun openDefaultApp(key: String, title: String) {
+        val pkg = prefs.getString(key, null)
+        val app = allApps.firstOrNull { it.packageName == pkg }
+        if (app != null) {
+            launch(app)
+        } else {
+            chooseDefaultApp(key, title)
+        }
+    }
+
+    private fun chooseDefaultApp(key: String, title: String) {
+        if (allApps.isEmpty()) {
+            Toast.makeText(this, "Apps are still loading", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = allApps.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(labels) { _, which ->
+                val app = allApps[which]
+                prefs.edit().putString(key, app.packageName).apply()
+                launch(app)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun openAppInfo(app: AppInfo) {
@@ -1186,6 +1227,8 @@ class MainActivity : Activity() {
         private const val KEY_FAVORITES = "favorites"
         private const val KEY_WIDGETS = "widget_ids"
         private const val KEY_WIDGET_HEIGHTS = "widget_heights"
+        private const val KEY_CLOCK_APP = "clock_app"
+        private const val KEY_CALENDAR_APP = "calendar_app"
         private const val PAGE_HOME = 1
         private const val WIDGET_HOST_ID = 1024
         private const val REQUEST_PICK_WIDGET = 1001
