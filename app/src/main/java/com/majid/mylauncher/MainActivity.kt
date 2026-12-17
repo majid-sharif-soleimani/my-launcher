@@ -53,6 +53,7 @@ class PagerScrollView(context: Context) : HorizontalScrollView(context) {
     private var startScrollX = 0
     private var dragging = false
     private var animator: android.animation.ValueAnimator? = null
+    private var animatorTargetX: Int? = null
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
 
     fun currentPage(): Int =
@@ -62,16 +63,35 @@ class PagerScrollView(context: Context) : HorizontalScrollView(context) {
         if (pageWidth == 0) return
         val targetX = page.coerceIn(0, 2) * pageWidth
         animator?.cancel()
+        animator = null
+        animatorTargetX = null
         if (!smooth || scrollX == targetX) {
             scrollTo(targetX, 0)
             return
         }
+        animatorTargetX = targetX
         animator = android.animation.ValueAnimator.ofInt(scrollX, targetX).apply {
             duration = 220
             interpolator = android.view.animation.DecelerateInterpolator()
             addUpdateListener { scrollTo(it.animatedValue as Int, 0) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (animatorTargetX == targetX) animatorTargetX = null
+                }
+            })
             start()
         }
+    }
+
+    /** If a touch interrupts the page animation, land exactly on its target
+     *  page instead of freezing between pages with a sliver of the next
+     *  page showing at the edge. */
+    private fun settleAnimator() {
+        val target = animatorTargetX
+        animator?.cancel()
+        animator = null
+        animatorTargetX = null
+        if (target != null) scrollTo(target, 0)
     }
 
     override fun fling(velocityX: Int) {
@@ -81,7 +101,7 @@ class PagerScrollView(context: Context) : HorizontalScrollView(context) {
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                animator?.cancel()
+                settleAnimator()
                 downX = ev.x
                 downY = ev.y
                 startPage = currentPage()
@@ -105,7 +125,7 @@ class PagerScrollView(context: Context) : HorizontalScrollView(context) {
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                animator?.cancel()
+                settleAnimator()
                 downX = ev.x
                 downY = ev.y
                 startPage = currentPage()
@@ -199,6 +219,15 @@ class MainActivity : Activity() {
         handler.post(clockRunnable)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Re-snap exactly onto the current page, so returning with the
+        // Home key never leaves a sliver of the neighbouring page showing.
+        if (::pager.isInitialized) {
+            pager.post { pager.goToPage(pager.currentPage(), smooth = false) }
+        }
+    }
+
     override fun onStop() {
         handler.removeCallbacks(clockRunnable)
         try {
@@ -267,6 +296,34 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams(pageWidth * 3, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         setContentView(pager)
+        // Size pages from the pager's real measured width, not the display
+        // metrics: if the two differ, a sliver of the next page stays
+        // visible at the edge and the home page sits off-centre.
+        pager.addOnLayoutChangeListener { _, left, top, right, bottom,
+                                          oldLeft, oldTop, oldRight, oldBottom ->
+            val width = right - left
+            val oldWidth = oldRight - oldLeft
+            val height = bottom - top
+            val oldHeight = oldBottom - oldTop
+            // Height changes too (keyboard opening/closing resizes the
+            // window): re-snap so no sliver of the next page is left showing.
+            if (width > 0 && (width != oldWidth || height != oldHeight)) {
+                val page = if (oldWidth == 0) PAGE_HOME else pager.currentPage()
+                if (width != oldWidth) {
+                    pager.pageWidth = width
+                    for (i in 0 until strip.childCount) {
+                        val child = strip.getChildAt(i)
+                        val params = child.layoutParams
+                        params.width = width
+                        child.layoutParams = params
+                    }
+                    val stripParams = strip.layoutParams
+                    stripParams.width = width * 3
+                    strip.layoutParams = stripParams
+                }
+                pager.post { pager.goToPage(page, smooth = false) }
+            }
+        }
         pager.post { pager.goToPage(PAGE_HOME, smooth = false) }
     }
 
@@ -745,6 +802,9 @@ class MainActivity : Activity() {
     private fun hideSearch() {
         if (!::searchInput.isInitialized) return
         searchInput.setText("")
+        // Drop focus as well as hiding the keyboard: a still-focused search
+        // box brings the keyboard back when the Home key returns here.
+        searchInput.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(searchInput.windowToken, 0)
     }
