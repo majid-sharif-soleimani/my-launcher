@@ -47,51 +47,92 @@ import kotlin.math.roundToInt
 class PagerScrollView(context: Context) : HorizontalScrollView(context) {
     var pageWidth: Int = 0
     private var downX = 0f
+    private var downY = 0f
     private var startPage = 1
-    private var velocityTracker: android.view.VelocityTracker? = null
+    private var startScrollX = 0
+    private var dragging = false
+    private var animator: android.animation.ValueAnimator? = null
+    private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
 
     fun currentPage(): Int =
         if (pageWidth == 0) 1 else (scrollX.toFloat() / pageWidth).roundToInt().coerceIn(0, 2)
 
     fun goToPage(page: Int, smooth: Boolean = true) {
         if (pageWidth == 0) return
-        val x = page.coerceIn(0, 2) * pageWidth
-        if (smooth) smoothScrollTo(x, 0) else scrollTo(x, 0)
+        val targetX = page.coerceIn(0, 2) * pageWidth
+        animator?.cancel()
+        if (!smooth || scrollX == targetX) {
+            scrollTo(targetX, 0)
+            return
+        }
+        animator = android.animation.ValueAnimator.ofInt(scrollX, targetX).apply {
+            duration = 220
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { scrollTo(it.animatedValue as Int, 0) }
+            start()
+        }
     }
 
-    // Snapping is decided in onTouchEvent from drag distance + velocity.
-    // The default fling would fight that animation and make the page flicker.
     override fun fling(velocityX: Int) {
-        // Intentionally empty.
+        // Snapping is handled manually; the default fling overshoots pages.
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                animator?.cancel()
+                downX = ev.x
+                downY = ev.y
+                startPage = currentPage()
+                startScrollX = scrollX
+                dragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                if (kotlin.math.abs(dx) > touchSlop &&
+                    kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f
+                ) {
+                    dragging = true
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
-        if (velocityTracker == null) {
-            velocityTracker = android.view.VelocityTracker.obtain()
-        }
-        velocityTracker?.addMovement(ev)
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                animator?.cancel()
                 downX = ev.x
+                downY = ev.y
                 startPage = currentPage()
+                startScrollX = scrollX
+                dragging = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.x - downX
+                if (!dragging && kotlin.math.abs(dx) > touchSlop) dragging = true
+                if (dragging && pageWidth > 0) {
+                    val x = (startScrollX - dx).toInt().coerceIn(0, pageWidth * 2)
+                    scrollTo(x, 0)
+                }
+                return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val dx = ev.x - downX
-                velocityTracker?.computeCurrentVelocity(1000)
-                val velocityX = velocityTracker?.xVelocity ?: 0f
-                velocityTracker?.recycle()
-                velocityTracker = null
-                // A short swipe is enough: ~15% of the page or a quick flick.
-                // Finger moving left reveals the page on the right, and vice versa.
+                // A short swipe is enough; finger left -> page on the right.
                 val threshold = pageWidth * 0.15f
                 val target = when {
-                    dx < -threshold || velocityX < -500f -> startPage + 1
-                    dx > threshold || velocityX > 500f -> startPage - 1
+                    dx < -threshold -> startPage + 1
+                    dx > threshold -> startPage - 1
                     else -> startPage
                 }
-                val handled = super.onTouchEvent(ev)
+                dragging = false
                 goToPage(target)
-                return handled
+                return true
             }
         }
         return super.onTouchEvent(ev)
@@ -413,7 +454,9 @@ class MainActivity : Activity() {
         }
         val title = text("Widgets", 24f, bold = true, gravity = Gravity.START)
         val add = text("+ Add", 20f, bold = true, gravity = Gravity.END).apply {
-            setPadding(dp(16), dp(8), 0, dp(8))
+            setPadding(dp(24), dp(16), dp(8), dp(16))
+            isClickable = true
+            isFocusable = true
             setOnClickListener { pickWidget() }
         }
         header.addView(
@@ -831,18 +874,48 @@ class MainActivity : Activity() {
     }
 
     private fun pickWidget() {
-        val id = widgetHost.allocateAppWidgetId()
-        pendingWidgetId = id
-        val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).apply {
-            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
-        }
-        try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQUEST_PICK_WIDGET)
+        // Own picker dialog: the system picker is unreliable on some phones.
+        val providers = try {
+            widgetManager.installedProviders
         } catch (_: Exception) {
-            discardPendingWidget()
-            Toast.makeText(this, "No widget picker available", Toast.LENGTH_SHORT).show()
+            emptyList()
         }
+        if (providers.isEmpty()) {
+            Toast.makeText(this, "No widgets available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val sorted = providers.sortedBy {
+            it.loadLabel(packageManager)?.toString()?.lowercase() ?: ""
+        }
+        val labels = sorted.map {
+            it.loadLabel(packageManager)?.toString() ?: it.provider.packageName
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Choose a widget")
+            .setItems(labels) { _, which ->
+                val info = sorted[which]
+                val id = widgetHost.allocateAppWidgetId()
+                pendingWidgetId = id
+                if (widgetManager.bindAppWidgetIdIfAllowed(id, info.provider)) {
+                    configureOrFinish(id)
+                } else {
+                    val bindIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                    }
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(bindIntent, REQUEST_BIND_WIDGET)
+                    } catch (_: Exception) {
+                        discardPendingWidget()
+                        Toast.makeText(
+                            this, "Could not add widget", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun discardPendingWidget() {
@@ -939,6 +1012,7 @@ class MainActivity : Activity() {
         }
         addWidgetView(id)
         updateWidgetEmpty()
+        Toast.makeText(this, "Widget added", Toast.LENGTH_SHORT).show()
     }
 
     private fun addWidgetView(id: Int) {
@@ -960,8 +1034,18 @@ class MainActivity : Activity() {
         val heightDp = max(info.minHeight, 110)
         val widthDp = (resources.displayMetrics.widthPixels /
             resources.displayMetrics.density).roundToInt() - 32
+        val options = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, widthDp)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, widthDp)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, heightDp)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, heightDp)
+        }
+        try {
+            widgetManager.updateAppWidgetOptions(id, options)
+        } catch (_: Exception) {
+        }
         @Suppress("DEPRECATION")
-        hostView.updateAppWidgetSize(Bundle(), widthDp, heightDp, widthDp, heightDp)
+        hostView.updateAppWidgetSize(options, widthDp, heightDp, widthDp, heightDp)
 
         val wrapper = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
