@@ -320,7 +320,7 @@ class MainActivity : Activity() {
             cacheColorHint = Color.TRANSPARENT
             isVerticalScrollBarEnabled = true
             setOnItemClickListener { _, _, position, _ ->
-                adapter.appAt(position)?.let { launch(it) }
+                this@MainActivity.adapter.appAt(position)?.let { launch(it) }
             }
         }
         column.addView(
