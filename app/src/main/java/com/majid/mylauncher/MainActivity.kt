@@ -1377,7 +1377,9 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_DOWN -> {
                     moveStartY = event.rawY
                     moveDy = 0f
-                    wrapper.alpha = 0.85f
+                    wrapper.alpha = 0.95f
+                    wrapper.getChildAt(1).visibility = View.VISIBLE
+                    wrapper.getChildAt(2).visibility = View.GONE
                     view.parent?.requestDisallowInterceptTouchEvent(true)
                     true
                 }
@@ -1405,13 +1407,25 @@ class MainActivity : Activity() {
                         widgetContainer.getChildAt(i).translationY = 0f
                     }
                     wrapper.alpha = 1f
+                    if (target == current || current < 0) {
+                        wrapper.getChildAt(1).visibility = View.GONE
+                        wrapper.getChildAt(2).visibility = View.VISIBLE
+                    }
                     if (target != current && current >= 0) {
-                        widgetContainer.removeView(wrapper)
-                        widgetContainer.addView(wrapper, target)
+                        // Rebuild the widget views in the new order instead
+                        // of re-attaching the same host view, which crashes
+                        // with some widgets (e.g. ones containing lists).
                         val ids = (0 until widgetContainer.childCount).mapNotNull {
                             widgetContainer.getChildAt(it).tag as? Int
+                        }.toMutableList()
+                        if (current in ids.indices) {
+                            val movedId = ids.removeAt(current)
+                            ids.add(target.coerceIn(0, ids.size), movedId)
+                            saveWidgetIds(ids)
+                            widgetContainer.removeAllViews()
+                            ids.forEach { addWidgetView(it) }
+                            updateWidgetEmpty()
                         }
-                        saveWidgetIds(ids)
                     }
                     true
                 }
@@ -1432,6 +1446,23 @@ class MainActivity : Activity() {
         handleRow.addView(removeButton)
         wrapper.addView(
             handleRow,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        // While dragging to reorder, the widget collapses to this single
+        // informational row; on release it returns to the full widget.
+        val widgetLabel = info.loadLabel(packageManager)?.toString()
+            ?: info.provider.packageName
+        val dragLabel = text(widgetLabel, 20f, gravity = Gravity.START).apply {
+            setBackgroundColor(Color.rgb(38, 38, 38))
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        wrapper.addView(
+            dragLabel,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
