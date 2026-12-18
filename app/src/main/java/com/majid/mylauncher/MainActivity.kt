@@ -184,6 +184,8 @@ class MainActivity : Activity() {
     private var searchOpenedAt: Long = 0L
     private lateinit var adapter: AppsAdapter
     private lateinit var widgetContainer: LinearLayout
+    private lateinit var widgetEditButton: TextView
+    private var widgetEditMode = false
     private lateinit var widgetEmptyView: TextView
     private lateinit var widgetHost: AppWidgetHost
     private lateinit var widgetManager: AppWidgetManager
@@ -591,6 +593,12 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(56), dp(20), dp(12))
         }
         val title = text("Widgets", 24f, bold = true, gravity = Gravity.START)
+        widgetEditButton = text("Edit", 20f, bold = true, gravity = Gravity.END).apply {
+            setPadding(dp(16), dp(16), dp(8), dp(16))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { setWidgetEditMode(!widgetEditMode) }
+        }
         val add = text("+ Add", 20f, bold = true, gravity = Gravity.END).apply {
             setPadding(dp(24), dp(16), dp(8), dp(16))
             isClickable = true
@@ -601,11 +609,12 @@ class MainActivity : Activity() {
             title,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
+        header.addView(widgetEditButton)
         header.addView(add)
         column.addView(header)
 
         widgetEmptyView = text(
-            "No widgets yet.\nTap + Add to choose a widget.\nTap ✕ above a widget to remove it.",
+            "No widgets yet.\nTap + Add to choose a widget.\nTap Edit to move, resize or remove widgets.",
             17f,
             color = Color.rgb(170, 170, 170)
         ).apply { setPadding(dp(24), dp(48), dp(24), dp(24)) }
@@ -1045,6 +1054,20 @@ class MainActivity : Activity() {
             if (widgetContainer.childCount == 0) View.VISIBLE else View.GONE
     }
 
+    private fun setWidgetEditMode(editing: Boolean) {
+        widgetEditMode = editing
+        if (::widgetEditButton.isInitialized) {
+            widgetEditButton.text = if (editing) "Done" else "Edit"
+        }
+        if (::widgetContainer.isInitialized) {
+            for (i in 0 until widgetContainer.childCount) {
+                val wrapper = widgetContainer.getChildAt(i) as? LinearLayout
+                wrapper?.getChildAt(0)?.visibility =
+                    if (editing) View.VISIBLE else View.GONE
+            }
+        }
+    }
+
     private fun pickWidget() {
         // Own picker dialog: the system picker is unreliable on some phones.
         val providers = try {
@@ -1328,7 +1351,74 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
+            // Controls only show in edit mode (Edit button at the top).
+            visibility = if (widgetEditMode) View.VISIBLE else View.GONE
         }
+        // Drag handle to reorder widgets vertically.
+        val moveHandle = text("☰", 20f, color = Color.rgb(170, 170, 170)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(6), dp(20), dp(6))
+        }
+        var moveStartY = 0f
+        var moveDy = 0f
+        fun moveTargetIndex(dy: Float): Int {
+            val center = wrapper.top + wrapper.height / 2f + dy
+            var target = 0
+            for (i in 0 until widgetContainer.childCount) {
+                val child = widgetContainer.getChildAt(i)
+                if (child !== wrapper && child.top + child.height / 2f < center) {
+                    target++
+                }
+            }
+            return target
+        }
+        moveHandle.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    moveStartY = event.rawY
+                    moveDy = 0f
+                    wrapper.alpha = 0.85f
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    moveDy = event.rawY - moveStartY
+                    wrapper.translationY = moveDy
+                    val current = widgetContainer.indexOfChild(wrapper)
+                    val target = moveTargetIndex(moveDy)
+                    val shift = (wrapper.height + dp(16)).toFloat()
+                    for (i in 0 until widgetContainer.childCount) {
+                        val child = widgetContainer.getChildAt(i)
+                        if (child === wrapper) continue
+                        child.translationY = when {
+                            current < target && i in (current + 1)..target -> -shift
+                            current > target && i in target until current -> shift
+                            else -> 0f
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val current = widgetContainer.indexOfChild(wrapper)
+                    val target = moveTargetIndex(moveDy)
+                    for (i in 0 until widgetContainer.childCount) {
+                        widgetContainer.getChildAt(i).translationY = 0f
+                    }
+                    wrapper.alpha = 1f
+                    if (target != current && current >= 0) {
+                        widgetContainer.removeView(wrapper)
+                        widgetContainer.addView(wrapper, target)
+                        val ids = (0 until widgetContainer.childCount).mapNotNull {
+                            widgetContainer.getChildAt(it).tag as? Int
+                        }
+                        saveWidgetIds(ids)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        handleRow.addView(moveHandle)
         handleRow.addView(
             handle,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
