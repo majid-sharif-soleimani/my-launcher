@@ -5,9 +5,11 @@ import android.app.AlertDialog
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetHostView
 import android.appwidget.AppWidgetManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
@@ -190,6 +192,14 @@ class MainActivity : Activity() {
     private var favorites: MutableList<String> = mutableListOf()
     private var pendingWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID
     private val iconCache = mutableMapOf<String, Drawable?>()
+
+    // Refresh the app list when apps are installed, updated or removed,
+    // so an uninstalled app does not linger in the list.
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            loadApps()
+        }
+    }
     private val handler = Handler(Looper.getMainLooper())
 
     private val clockRunnable = object : Runnable {
@@ -213,6 +223,28 @@ class MainActivity : Activity() {
         buildUi()
         restoreWidgets()
         loadApps()
+        val packageFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(packageReceiver, packageFilter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(packageReceiver, packageFilter)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(packageReceiver)
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
     }
 
     override fun onStart() {
@@ -231,6 +263,8 @@ class MainActivity : Activity() {
         if (::pager.isInitialized) {
             pager.post { pager.goToPage(pager.currentPage(), smooth = false) }
         }
+        // Pick up installs/uninstalls that happened while we were away.
+        loadApps()
     }
 
     override fun onStop() {
@@ -632,6 +666,7 @@ class MainActivity : Activity() {
                 compareBy(String.CASE_INSENSITIVE_ORDER) { it.label }
             )
             runOnUiThread {
+                iconCache.keys.retainAll(apps.map { it.packageName }.toSet())
                 allApps = apps
                 favorites = loadFavorites(apps)
                 rebuildHome()
